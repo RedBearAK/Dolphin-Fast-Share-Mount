@@ -744,8 +744,10 @@ class ChooseManyDialogTests(unittest.TestCase):
         ui = fsm.UI(False, mock.Mock())
         for answer, expected in (("", [0]), ("all", [0, 1]), ("2 1", [1, 0]), ("2,2", [1]),
                                  ("3", None), ("x", None)):
-            with mock.patch.object(fsm.sys.stdin, "isatty", return_value=True), \
-                    mock.patch("builtins.input", return_value=answer), \
+            terminal = io.StringIO(answer + "\n")
+            terminal.isatty = lambda: True
+            with mock.patch("sys.stdin", terminal), \
+                    mock.patch.object(fsm.UI, "_open_terminal", side_effect=io.StringIO), \
                     mock.patch("sys.stdout", new_callable=io.StringIO), \
                     mock.patch("sys.stderr", new_callable=io.StringIO):
                 self.assertEqual(ui.choose_many("x", self.ITEMS), expected, repr(answer))

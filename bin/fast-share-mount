@@ -782,12 +782,57 @@ class UI:
             run(["zenity", "--error", "--title", APP_NAME, "--text", f"{title}\n\n{details}"],
                 timeout=3600)
 
+    @staticmethod
+    def _open_terminal():
+        """The controlling terminal, opened for writing (OSError without one)."""
+        return open("/dev/tty", "w", errors="replace")
+
+    @classmethod
+    def _to_terminal(cls, text: str) -> None:
+        """Write TEXT to the controlling terminal, as getpass does for its
+        prompt, so redirecting stdout or stderr cannot hide a question;
+        stderr when there is no terminal to open."""
+        try:
+            with cls._open_terminal() as terminal:
+                terminal.write(text)
+                terminal.flush()
+            return
+        except OSError:
+            pass
+        print(text, end="", file=sys.stderr, flush=True)
+
+    @classmethod
+    def _terminal_line(cls, prompt: str) -> str | None:
+        """Show PROMPT on the terminal and read one line from stdin, without
+        its line ending; None at end of input. A line that cannot be decoded
+        reads as U+FFFD (the replacement character), which every caller
+        refuses as an answer. Ctrl+C (KeyboardInterrupt) is left to the
+        caller: see _terminal_line_or_cancel."""
+        cls._to_terminal(prompt)
+        try:
+            line = sys.stdin.readline()
+        except UnicodeDecodeError:
+            return "�"
+        if not line:
+            cls._to_terminal("\n")
+            return None
+        return line[:-1] if line.endswith("\n") else line
+
+    @classmethod
+    def _terminal_line_or_cancel(cls, prompt: str) -> str | None:
+        """_terminal_line, with Ctrl+C read as a cancel (None) as well."""
+        try:
+            return cls._terminal_line(prompt)
+        except KeyboardInterrupt:
+            cls._to_terminal("\n")
+            return None
+
     def ask_yes_no(self, question: str) -> bool:
         if not self.gui:
             if not sys.stdin.isatty():
                 return False
-            answer = input(f"{question} [y/N] ")
-            return answer.strip().lower() in ("y", "yes")
+            answer = self._terminal_line(f"{question} [y/N] ")
+            return answer is not None and answer.strip().lower() in ("y", "yes")
         if which("kdialog"):
             return run(["kdialog", "--title", APP_NAME, "--yesno", question],
                        timeout=3600).returncode == 0
@@ -803,12 +848,13 @@ class UI:
             if not sys.stdin.isatty():
                 raise UsageError("No terminal to ask in; name the share: "
                                  "fast-share-mount unmount PATH")
-            print(text)
-            for number, (label, ticked) in enumerate(items, 1):
-                print(f"  {number}{'*' if ticked else ' '} {label}")
-            try:
-                answer = input(f"Numbers to {verb} (Enter for the ones marked *, 'all' for all): ")
-            except (EOFError, KeyboardInterrupt):
+            # The list goes where its prompt goes (see _to_terminal).
+            self._to_terminal("".join([f"{text}\n"] + [
+                f"  {number}{'*' if ticked else ' '} {label}\n"
+                for number, (label, ticked) in enumerate(items, 1)]))
+            answer = self._terminal_line_or_cancel(
+                f"Numbers to {verb} (Enter for the ones marked *, 'all' for all): ")
+            if answer is None:
                 return None
             answer = answer.strip().lower()
             if not answer:
@@ -896,9 +942,9 @@ class UI:
         if not self.gui:
             if not sys.stdin.isatty():
                 return None
-            try:
-                answer = input(f"{prompt} [{default}] ")
-            except (EOFError, KeyboardInterrupt):
+            shown = f"{prompt} [{default}] " if default else f"{prompt} "
+            answer = self._terminal_line_or_cancel(shown)
+            if answer is None:
                 return None
             return answer.strip() or default
         if which("kdialog"):
@@ -1437,8 +1483,9 @@ class App:
         times, when the answer is not supported). The answer stands for the
         server's other shares in this run, and so does a cancel of this
         first box; REUSE=False (a retry) asks even so and remembers only an
-        answer. DEFAULT (which may carry a domain the same way) when there
-        is no way to ask. (None, None, 1) when cancelled, (None, None, 2)
+        answer. A DEFAULT that would not pass as an answer is not
+        prefilled. DEFAULT, as a plain name, when there is no way to ask.
+        (None, None, 1) when cancelled, (None, None, 2)
         for an answer not supported. Logs where the name came from."""
         names = getattr(self, "_server_users", None)
         if names is None:
@@ -1456,13 +1503,16 @@ class App:
                           f"skipping share '{ref.share}'")
             return None, None, 1
         if not self.ui.can_ask():
-            domain, name = split_login(default)
-            if name and (domain is None or is_valid_domain(domain)) and (
-                    name.lower() == "guest" or is_valid_user(name)):
-                self.log_login(name, domain, host, "the default, with no way to ask")
-                return name, domain, 0
+            # Used as a plain name, as when nothing is asked (see mount_one).
+            if default and (default.lower() == "guest" or is_valid_user(default)):
+                self.log_login(default, None, host, "the default, with no way to ask")
+                return default, None, 0
             self.ui.error("Cannot mount this location", f"User name not supported: {default}")
             return None, None, 2
+        # A default that would not pass as an answer (a login name such as
+        # '--geometry') is not passed to the dialog: the box starts empty.
+        if self.login_problem(default)[0] is not None:
+            default = ""
         for _ in range(3):
             answer = self.ui.ask_user_name(f"{reason}User name for {ref.host} "
                                            f"(share {ref.share}):", default)
@@ -1471,24 +1521,33 @@ class App:
                     cancelled.add(host)
                     self.ui.notify("Cancelled", f"No user name given for {ref.host}.")
                 return None, None, 1
-            # The same two forms the address takes (see parse_smb_url).
-            domain, name = split_login(answer)
-            if domain is not None and not is_valid_domain(domain):
-                problem = f"Domain not supported: {domain}"
-            elif answer.startswith((";", "\\")):
-                # split_login drops an empty domain, which would then fall
-                # back to the setting without a word.
-                problem = f"No domain before the '{answer[0]}': {answer}"
-            elif not name:
-                problem = f"No user name after the domain: {answer}" if domain else "No user name given."
-            elif name.lower() != "guest" and not is_valid_user(name):
-                problem = f"User name not supported: {name}"
-            else:
+            problem, domain, name = self.login_problem(answer)
+            if problem is None:
                 names[host] = (name, domain)
                 self.log_login(name, domain, host, "the name box")
                 return name, domain, 0
             self.ui.error("Cannot mount this location", problem)
         return None, None, 2
+
+    @staticmethod
+    def login_problem(answer: str) -> tuple:
+        """(problem, domain, name) for a name typed in the name box: PROBLEM
+        is None when the answer is supported."""
+        # The same two forms the address takes (see parse_smb_url).
+        domain, name = split_login(answer)
+        if domain is not None and not is_valid_domain(domain):
+            problem = f"Domain not supported: {domain}"
+        elif answer.startswith((";", "\\")):
+            # split_login drops an empty domain, which would then fall
+            # back to the setting without a word.
+            problem = f"No domain before the '{answer[0]}': {answer}"
+        elif not name:
+            problem = f"No user name after the domain: {answer}" if domain else "No user name given."
+        elif name.lower() != "guest" and not is_valid_user(name):
+            problem = f"User name not supported: {name}"
+        else:
+            problem = None
+        return problem, domain, name
 
     def log_login(self, user: str, domain: str | None, host: str, source: str) -> None:
         """The one line per login that says where its user name came from."""
@@ -1659,8 +1718,9 @@ class App:
                 break
 
         if not result.ok:
-            if result.code == "EAUTH":
-                # Ask the name again for the server's next share.
+            if result.code == "EAUTH" and not explicit:
+                # Ask the name again for the server's next share (a failed
+                # explicit name keeps the one typed earlier for the server).
                 getattr(self, "_server_users", {}).pop(ref.host.lower(), None)
             title, body = explain(result, ref, tried)
             self.log.error(f"helper: {result.code} {result.message} [{result.detail}]")

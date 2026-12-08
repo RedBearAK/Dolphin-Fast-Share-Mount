@@ -3,6 +3,7 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 
+import io
 import os
 import subprocess
 import tempfile
@@ -168,14 +169,63 @@ class UserNameFlowTests(unittest.TestCase):
         self.assertEqual(ui.errors, [("Cannot mount this location", "User name not supported: bad,name")])
         app.elevator.run_helper.assert_not_called()
 
-    def test_unsupported_login_name_is_only_the_default_of_the_box(self):
-        ui = NameUI(names=["riley"], passwords=["opensesame"])
-        app = self.app(ui, helper_results=[self.ok()])
-        with mock.patch.object(fsm.getpass, "getuser", return_value="bad,name"):
+    def test_no_way_to_ask_takes_the_default_as_a_plain_name(self):
+        # Refused there as when nothing is asked (no terminal, no --gui).
+        for setting in ("CORP\\jordan", "Lab-East;riley", "ad.example.org\\Avery Lee"):
+            for options in (("--gui",), ()):
+                ui = NameUI(names=["unused"], passwords=["opensesame"], can_ask=False)
+                app = self.app(ui, options=options, helper_results=[self.ok()])
+                app.config["user"] = setting
+                self.assertEqual(self.mount(app), 2, (setting, options))
+                self.assertEqual(ui.errors, [("Cannot mount this location", f"User name not supported: {setting}")])
+                self.assertEqual(ui.name_prompts, [])
+                app.elevator.run_helper.assert_not_called()
+        ui = NameUI(passwords=["unused"], can_ask=False)
+        app = self.app(ui, options=["--gui"], helper_results=[self.ok()])
+        app.config["user"] = "GUEST"
+        self.assertEqual(self.mount(app), 0)
+        self.assertEqual(self.logins(app), [(["--guest"], None)])
+
+    def test_unsupported_login_name_is_not_the_default_of_the_box(self):
+        for login, typed in (("bad,name", "riley"), ("--geometry", "avery"), ("-x", "Casey.Lee"),
+                             ("CORP\\", "jordan")):
+            ui = NameUI(names=[typed], passwords=["opensesame"])
+            app = self.app(ui, helper_results=[self.ok()])
+            with mock.patch.object(fsm.getpass, "getuser", return_value=login):
+                self.assertEqual(self.mount(app), 0)
+            self.assertEqual(ui.name_prompts, [("User name for nas.example.net (share Media):", "")])
+            self.assertEqual(ui.errors, [])
+            self.assertEqual(self.logins(app), [(["--user", typed], "opensesame")])
+
+    def test_unsupported_default_never_reaches_the_dialog_argv(self):
+        ref = fsm.parse_smb_url("smb://nas.example.net/Media")
+        for login in ("--geometry", "-x", "bad,name"):
+            for tool in ("kdialog", "zenity"):
+                with mock.patch.object(fsm, "which", lambda name: f"/usr/bin/{name}" if name == tool else None), \
+                        mock.patch.object(fsm, "run", return_value=subprocess.CompletedProcess(
+                            [], 0, "riley\n", "")) as run:
+                    app = self.app(fsm.UI(True, mock.Mock()))
+                    self.assertEqual(app.choose_user(ref, login), ("riley", None, 0))
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[-1], "", (login, tool))
+                self.assertNotIn(login, argv)
+            terminal = io.StringIO("\nriley\n")
+            terminal.isatty = lambda: True
+            app = self.app(fsm.UI(False, mock.Mock()))
+            with mock.patch("sys.stdin", terminal), \
+                    mock.patch.object(fsm.UI, "_to_terminal") as shown, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                self.assertEqual(app.choose_user(ref, login), ("riley", None, 0))
+            self.assertEqual(shown.call_args_list, [mock.call("User name for nas.example.net (share Media): ")] * 2)
+            self.assertEqual(errors.getvalue(), "Cannot mount this location: No user name given.\n")
+
+    def test_supported_settings_name_with_a_domain_is_the_default_of_the_box(self):
+        for setting in ("CORP\\jordan", "Lab-East;riley", "Guest"):
+            ui = NameUI(names=["avery"], passwords=["opensesame"])
+            app = self.app(ui, helper_results=[self.ok()])
+            app.config["user"] = setting
             self.assertEqual(self.mount(app), 0)
-        self.assertEqual(ui.name_prompts, [("User name for nas.example.net (share Media):", "bad,name")])
-        self.assertEqual(ui.errors, [])
-        self.assertEqual(self.logins(app), [(["--user", "riley"], "opensesame")])
+            self.assertEqual([default for _, default in ui.name_prompts], [setting])
 
     def test_unsupported_name_is_asked_again(self):
         ui = NameUI(names=["jordan smith!", "", "riley"], passwords=["opensesame"])
@@ -653,7 +703,23 @@ class UserNameFlowTests(unittest.TestCase):
             self.assertEqual(self.mount(app), 1)
             self.assertEqual(self.logins(app), [(["--guest"], None)])
             self.assertEqual(ui.prompts, [])
-            self.assertEqual(ui.errors[0][0], "Login failed")
+            # A guest login names the server only.
+            self.assertEqual(ui.errors, [("Login failed", "Login failed for nas.example.net: "
+                                                          "wrong user name or password.")])
+
+    def test_failed_explicit_name_keeps_the_name_typed_for_the_server(self):
+        urls = ["smb://nas.example.net/Media", "smb://jordan@nas.example.net/Backups",
+                "smb://files.example.org/Docs", "smb://NAS.example.net/Photos"]
+        ui = NameUI(names=["avery", "riley", "unused"], passwords=["one", "two", "typo", None, "three", "four"])
+        app = self.app(ui, urls=urls, helper_results=[self.ok(), self.denied(), self.denied(), self.ok(),
+                                                      self.ok()])
+        app.launch_folders = mock.Mock()
+        self.assertEqual(app.cmd_mount(), 1)
+        self.assertEqual([prompt.split()[3] for prompt, _ in ui.name_prompts],
+                         ["nas.example.net", "files.example.org"])
+        self.assertEqual(self.logins(app), [(["--user", "avery"], "one"), (["--user", "jordan"], "two"),
+                                            (["--user", "jordan"], "typo"), (["--user", "riley"], "three"),
+                                            (["--user", "avery"], "four")])
 
     # -- dialogs from the environment without --gui (a script, an autostart entry) --
 
@@ -796,10 +862,14 @@ class UserNameBoxTests(unittest.TestCase):
 
     def test_terminal(self):
         ui = fsm.UI(False, mock.Mock())
-        with mock.patch.object(fsm.sys.stdin, "isatty", return_value=True), \
-                mock.patch("builtins.input", side_effect=["", " riley ", EOFError]) as asked:
+        terminal = io.StringIO("\n riley \n")
+        terminal.isatty = lambda: True
+        with mock.patch("sys.stdin", terminal), \
+                mock.patch.object(fsm.UI, "_to_terminal") as shown, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
             self.assertEqual(ui.ask_user_name("User name for nas:", "morgan"), "morgan")
-            self.assertEqual(asked.call_args.args[0], "User name for nas: [morgan] ")
+            self.assertEqual(shown.call_args_list, [mock.call("User name for nas: [morgan] ")])
+            self.assertEqual(errors.getvalue(), "")
             self.assertEqual(ui.ask_user_name("User name for nas:", "morgan"), "riley")
             self.assertIsNone(ui.ask_user_name("User name for nas:", "morgan"))
             self.assertTrue(ui.can_ask())
