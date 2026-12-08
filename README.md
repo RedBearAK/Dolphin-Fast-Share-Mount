@@ -58,7 +58,7 @@ One folder per server keeps shares with generic names (`Shared`, `Media`, `Backu
 - `setfacl` (package `acl`)
 - `/usr/bin/python3` 3.10 or later (standard library only)
 - `pkexec` (polkit), or `sudo` with `ksshaskpass`
-- `kdialog` (or `zenity`) for the password prompt and dialogs
+- `kdialog` (or `zenity`) for the user name and password prompts and dialogs
 - `gdbus` (glib2 tools), to find the address behind a kio-fuse folder and to use KWallet
 - Optional: `kioclient` (KIO) to pick shares on a server; `notify-send` for notifications; KWallet (`kwallet-query`) or libsecret (`secret-tool`) to remember passwords
 
@@ -128,7 +128,7 @@ fast-share-mount mount smb://guest@printer-box/Scans
 fast-share-mount unmount nas.local/Media
 ```
 
-The user name comes from `--user`, else from the address (`smb://user@server/share`), else from the settings file, else your login name. Quote addresses that contain `;` in a shell. `smb://guest@...` or `--guest` connects without a password. In a terminal, the command prints its messages and prompts there; from the Dolphin menu it uses notifications and dialogs.
+A user name comes from `--user` or from the address (`smb://user@server/share`, or `smb://DOMAIN;user@server/share` with a domain) and is used as given. When neither gives one, the tool asks for the user name from the Dolphin menu or in a terminal before the first mount attempt of a share that is not mounted yet, unless `--guest` is given; the box is prefilled with the `user` setting or else your login name. Dolphin shows a share under an address that carries the name it logged in with, and its location bar hides the `user@` part until you click it: to log in under another name, browse to the address without a name (`smb://server/`) or pass `--user`. The tool asks once per server for all the shares picked together, and again after a failed login. A name typed there may carry a domain as `DOMAIN\user` or `DOMAIN;user`, which is used for that login instead of the address's domain or the `domain` setting (`user@domain` stays the whole user name). Each name and domain keeps its own saved password, so one server can have several accounts. Started any other way (a script or an autostart entry with no terminal), the tool does not ask: it uses the `user` setting or your login name. From the menu with no dialog program, the prefilled name is used. Quote addresses that contain `;` in a shell. `smb://guest@...` or `--guest` connects without a password. In a terminal, the command prints its messages and prompts there; from the Dolphin menu it uses notifications and dialogs.
 
 ## Settings
 
@@ -136,7 +136,7 @@ The user name comes from `--user`, else from the address (`smb://user@server/sha
 
 | Setting | Values | Default |
 |---|---|---|
-| `user` | user name for addresses that name none | your login name |
+| `user` | when neither `--user` nor the address gives a name: the name prefilled when the tool asks for one, and the name used when it does not ask | your login name |
 | `domain` | Windows domain or workgroup | none |
 | `smb_version` | `3.1.1`, `3.0.2`, `3.0`, `3`, `2.1`, `2.0`, `default`, `1.0` | empty: the kernel picks the newest version both sides speak (2.1 or later) |
 | `open_mode` | `tab`, `window`, `none` | `tab` |
@@ -150,7 +150,7 @@ SMB1 (`1.0`) is never used unless you set it here or pass `--vers 1.0`, because 
 
 Mounting needs root, so the tool has two halves.
 
-`fast-share-mount` runs as you. It reads the address Dolphin passes, checks whether the share is already mounted (by this tool, or by anything else such as fstab or Smb4K, in which case it opens that mount instead of stacking a second one), checks that the server answers on its SMB port, gets the password from KWallet or asks for it, and starts the helper through pkexec.
+`fast-share-mount` runs as you. It reads the address Dolphin passes, checks whether the share is already mounted (by this tool, or by anything else such as fstab or Smb4K, in which case it opens that mount instead of stacking a second one), checks that the server answers on its SMB port, asks for the user name when started from the menu or a terminal and neither `--user` nor the address gives one (see [Command line](#command-line)), gets the password from KWallet or asks for it, and starts the helper through pkexec.
 
 `fast-share-mount-helper` is a bash script, the only code that runs as root. It:
 

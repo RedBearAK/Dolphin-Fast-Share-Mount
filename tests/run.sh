@@ -23,6 +23,6 @@ fi
 
 python3 -I -c 'import ast, sys; ast.parse(open("bin/fast-share-mount").read())'
 cd tests
-python3 -B -m unittest -v test_user_side test_helper test_install 2>&1
+python3 -B -m unittest -v test_user_side test_user_name test_helper test_install 2>&1
 
 # End of File #

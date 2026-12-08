@@ -164,6 +164,17 @@ class ShareRef:
         return (self.host.lower(), self.share.lower())
 
 
+def split_login(login: str) -> tuple:
+    """(domain, user) from DOMAIN;user or DOMAIN\\user, either None when
+    empty; any other text (user@domain too) is all user name."""
+    domain, user = None, login
+    if ";" in login:
+        domain, user = login.split(";", 1)
+    elif "\\" in login:
+        domain, user = login.split("\\", 1)
+    return domain or None, user or None
+
+
 def parse_smb_url(url: str) -> ShareRef:
     """Parse smb://[domain;][user[:password]@]host[:port]/share[/sub/path].
 
@@ -176,15 +187,7 @@ def parse_smb_url(url: str) -> ShareRef:
     userinfo, has_user, hostport = parts.netloc.rpartition("@")
     user = domain = None
     if has_user:
-        login = urllib.parse.unquote(userinfo.split(":", 1)[0])
-        if ";" in login:
-            domain, user = login.split(";", 1)
-        elif "\\" in login:
-            domain, user = login.split("\\", 1)
-        else:
-            user = login
-        user = user or None
-        domain = domain or None
+        domain, user = split_login(urllib.parse.unquote(userinfo.split(":", 1)[0]))
     if hostport.startswith("["):
         raise UsageError("IPv6 address literals are not supported yet; use the server's name.")
     host_text, _, port_text = hostport.partition(":")
@@ -881,6 +884,35 @@ class UI:
             return None
         return result.stdout[:-1] if result.stdout.endswith("\n") else result.stdout
 
+    def can_ask(self) -> bool:
+        """Whether ask_user_name and ask_password have a way to ask."""
+        if not self.gui:
+            return sys.stdin.isatty()
+        return bool(which("kdialog") or which("zenity"))
+
+    def ask_user_name(self, prompt: str, default: str) -> str | None:
+        """The name typed (DEFAULT prefilled), stripped; None when cancelled
+        or no way to ask."""
+        if not self.gui:
+            if not sys.stdin.isatty():
+                return None
+            try:
+                answer = input(f"{prompt} [{default}] ")
+            except (EOFError, KeyboardInterrupt):
+                return None
+            return answer.strip() or default
+        if which("kdialog"):
+            result = run(["kdialog", "--title", APP_NAME, "--inputbox", prompt, default],
+                         timeout=3600)
+        elif which("zenity"):
+            result = run(["zenity", "--entry", "--title", APP_NAME, "--text", prompt,
+                          "--entry-text", default], timeout=3600)
+        else:
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip()
+
 
 # ---- saved passwords ----------------------------------------------------------------------
 
@@ -1397,12 +1429,90 @@ class App:
         base = root.url.rstrip("/")
         return [f"{base}/{urllib.parse.quote(shares[i])}/" for i in picked], 0
 
+    def choose_user(self, ref: ShareRef, default: str, reason: str = "",
+                    reuse: bool = True) -> tuple:
+        """(name, domain, 0): the user name for REF's server and the domain
+        typed with it as DOMAIN\\user or DOMAIN;user (None when none was
+        typed), asked in a box prefilled with DEFAULT (again, up to three
+        times, when the answer is not supported). The answer stands for the
+        server's other shares in this run, and so does a cancel of this
+        first box; REUSE=False (a retry) asks even so and remembers only an
+        answer. DEFAULT (which may carry a domain the same way) when there
+        is no way to ask. (None, None, 1) when cancelled, (None, None, 2)
+        for an answer not supported. Logs where the name came from."""
+        names = getattr(self, "_server_users", None)
+        if names is None:
+            names = self._server_users = {}
+        cancelled = getattr(self, "_cancelled_servers", None)
+        if cancelled is None:
+            cancelled = self._cancelled_servers = set()
+        host = ref.host.lower()
+        if reuse and host in names:
+            name, domain = names[host]
+            self.log_login(name, domain, host, "the name box, earlier in this run")
+            return name, domain, 0
+        if reuse and host in cancelled:
+            self.log.info(f"user name for '{host}' cancelled earlier in this run; "
+                          f"skipping share '{ref.share}'")
+            return None, None, 1
+        if not self.ui.can_ask():
+            domain, name = split_login(default)
+            if name and (domain is None or is_valid_domain(domain)) and (
+                    name.lower() == "guest" or is_valid_user(name)):
+                self.log_login(name, domain, host, "the default, with no way to ask")
+                return name, domain, 0
+            self.ui.error("Cannot mount this location", f"User name not supported: {default}")
+            return None, None, 2
+        for _ in range(3):
+            answer = self.ui.ask_user_name(f"{reason}User name for {ref.host} "
+                                           f"(share {ref.share}):", default)
+            if answer is None:
+                if reuse:
+                    cancelled.add(host)
+                    self.ui.notify("Cancelled", f"No user name given for {ref.host}.")
+                return None, None, 1
+            # The same two forms the address takes (see parse_smb_url).
+            domain, name = split_login(answer)
+            if domain is not None and not is_valid_domain(domain):
+                problem = f"Domain not supported: {domain}"
+            elif answer.startswith((";", "\\")):
+                # split_login drops an empty domain, which would then fall
+                # back to the setting without a word.
+                problem = f"No domain before the '{answer[0]}': {answer}"
+            elif not name:
+                problem = f"No user name after the domain: {answer}" if domain else "No user name given."
+            elif name.lower() != "guest" and not is_valid_user(name):
+                problem = f"User name not supported: {name}"
+            else:
+                names[host] = (name, domain)
+                self.log_login(name, domain, host, "the name box")
+                return name, domain, 0
+            self.ui.error("Cannot mount this location", problem)
+        return None, None, 2
+
+    def log_login(self, user: str, domain: str | None, host: str, source: str) -> None:
+        """The one line per login that says where its user name came from."""
+        self.log.info(f"user name '{user}' for '{host}' from {source}"
+                      + (f", domain '{domain}'" if domain else ""))
+
     def mount_one(self, ref: ShareRef) -> int:
         self.log.info(f"mount requested: smb:{ref.source}/{'/'.join(ref.subpath)}")
+        # A name from --user or the address (or --guest) is used as given.
+        # Dolphin shows shares under an address that carries the name it
+        # logged in with, so that name is the login the person is looking at.
+        # When neither gives a name, the tool asks from the menu (--gui) or in
+        # an interactive terminal (see choose_user), prefilled with this
+        # default, before the first mount attempt of a share not already
+        # mounted. Started any other way (a script or an autostart entry with
+        # no terminal, even with dialogs from the environment) nothing is
+        # asked and this default is used as given.
+        menu = bool(getattr(self.args, "gui", False))
+        explicit = bool(self.args.guest or self.args.user or ref.user
+                        or not (menu or (not self.ui.gui and self.ui.can_ask())))
         user = self.args.user or ref.user or self.config["user"] or getpass.getuser()
         guest = self.args.guest or user.lower() == "guest"
         domain = ref.domain or self.config["domain"] or None
-        if not guest and not is_valid_user(user):
+        if explicit and not guest and not is_valid_user(user):
             self.ui.error("Cannot mount this location", f"User name not supported: {user}")
             return 2
 
@@ -1414,7 +1524,9 @@ class App:
             if path_responds(own.target):
                 mounted_as = own.option("username")
                 note = ""
-                if mounted_as and not guest and mounted_as.lower() != user.lower():
+                if mounted_as and not explicit:
+                    note = f" (logged in as {mounted_as})"
+                elif mounted_as and not guest and mounted_as.lower() != user.lower():
                     note = f" (logged in as {mounted_as}; unmount it to log in as {user})"
                 self.ui.notify("Already mounted", f"{ref.source} is already mounted at "
                                f"{own.target}{note}.")
@@ -1449,63 +1561,108 @@ class App:
         if helper is None:
             return 1
 
-        args = ["mount", "--uid", str(self.uid), "--host", ref.host, "--share", ref.share]
-        if guest:
-            args.append("--guest")
+        # A domain typed in the name box wins over the address and the
+        # setting for that login; DEFAULT_DOMAIN applies when none is typed.
+        default_domain, typed_domain = domain, None
+        if explicit:
+            source = ("the option --guest" if self.args.guest else
+                      "the option --user" if self.args.user else
+                      "the address" if ref.user else
+                      "the settings or login name, not started from the menu or a terminal")
+            self.log_login("guest" if guest else user, domain, ref.host.lower(), source)
         else:
-            args += ["--user", user]
-        if domain:
-            args += ["--domain", domain]
+            user, typed_domain, status = self.choose_user(ref, user)
+            if user is None:
+                return status
+            guest = user.lower() == "guest"
+            domain = typed_domain or default_domain
+
+        options = []
         if ref.port:
-            args += ["--port", str(ref.port)]
+            options += ["--port", str(ref.port)]
         vers = self.args.vers or self.config["smb_version"]
         if vers:
-            args += ["--vers", vers]
-        args += self.name_arguments(ref)
+            options += ["--vers", vers]
+        options += self.name_arguments(ref)
+
+        def helper_args():
+            login = ["--guest"] if guest else ["--user", user]
+            if domain:
+                login += ["--domain", domain]
+            return ["mount", "--uid", str(self.uid), "--host", ref.host, "--share", ref.share,
+                    *login, *options]
 
         store = PasswordStore(self.log)
         key = wallet_key(user, ref.host, domain)
         password, prompted = None, False
-        # Asked right after the password, before the root prompt; the
-        # password is saved only once the mount has proved it right.
-        remember = None
+        # Asked right after the password, before the root prompt, once per
+        # key; the password is saved only once the mount has proved it right.
+        remember = {}
 
         def decide_remember():
-            nonlocal remember
-            if remember is not None or not store.kind:
+            if key in remember or not store.kind:
                 return
             setting = self.config["remember_password"]
             wallet = "KWallet" if store.kind == "kwallet" else "the keyring"
-            remember = setting == "always" or (setting == "ask" and self.ui.ask_yes_no(
+            remember[key] = setting == "always" or (setting == "ask" and self.ui.ask_yes_no(
                 f"Remember the password for {key} in {wallet} if the mount works?"))
+
+        def ask_password(reason: str) -> bool:
+            nonlocal password, prompted
+            password = self.ui.ask_password(f"{reason}Password for {key} (share {ref.share}):")
+            prompted = True
+            if password is None:
+                return False
+            decide_remember()
+            return True
 
         if not guest:
             password = store.get(key) if store.kind else None
-            if password is None:
-                password = self.ui.ask_password(f"Password for {key} (share {ref.share}):")
-                prompted = True
-                if password is None:
-                    self.ui.notify("Cancelled", f"No password given for {key}.")
-                    return 1
-                decide_remember()
+            if password is None and not ask_password(""):
+                self.ui.notify("Cancelled", f"No password given for {key}.")
+                return 1
 
         for attempt in range(3):
             if password is not None and len(password.encode("utf-8", "surrogateescape")) > 512:
                 self.ui.error("Password too long", "The password is longer than 512 bytes, "
                               "which is the most mount.cifs accepts.")
                 return 1
-            result = self.elevator.run_helper(helper, args, password)
-            if result.ok or result.code != "EAUTH" or guest or attempt == 2:
+            result = self.elevator.run_helper(helper, helper_args(), password)
+            tried = "" if guest else user  # the login the result is about
+            if result.ok or result.code != "EAUTH" or attempt == 2 or (guest and explicit):
                 break
-            reason = "The saved password was rejected." if not prompted else "Wrong password."
-            password = self.ui.ask_password(f"{reason} Password for {key} (share {ref.share}):")
-            prompted = True
-            if password is None:
+            reason = "The saved password was rejected. " if not prompted else "Wrong password. "
+            if not explicit:
+                # The name may be what was wrong: ask it again, prefilled
+                # with the one just tried (and the domain, if one was typed).
+                shown = f"{typed_domain}\\{user}" if typed_domain else user
+                name, new_domain, _ = self.choose_user(ref, shown, f"Login failed as '{shown}'. ",
+                                                       reuse=False)
+                if name is None:
+                    break
+                # Letter case alone does not make it another login.
+                if (name.lower(), (new_domain or default_domain or "").lower()) != (
+                        user.lower(), (domain or "").lower()):
+                    user, guest = name, name.lower() == "guest"
+                    typed_domain, domain = new_domain, new_domain or default_domain
+                    key = wallet_key(user, ref.host, domain)
+                    password, prompted, reason = None, False, ""
+                    if guest:
+                        continue
+                    if store.kind:
+                        password = store.get(key)
+                    if password is not None:
+                        continue
+                elif guest:
+                    break
+            if not ask_password(reason):
                 break
-            decide_remember()
 
         if not result.ok:
-            title, body = explain(result, ref, "" if guest else user)
+            if result.code == "EAUTH":
+                # Ask the name again for the server's next share.
+                getattr(self, "_server_users", {}).pop(ref.host.lower(), None)
+            title, body = explain(result, ref, tried)
             self.log.error(f"helper: {result.code} {result.message} [{result.detail}]")
             self.ui.error(title, body)
             return 1
@@ -1515,7 +1672,7 @@ class App:
             self.ui.error("Mount failed", f"The helper reported {state} but {mountpoint or '?'} "
                           f"does not answer.")
             return 1
-        if prompted and password is not None and remember and state == "OK":
+        if prompted and password is not None and remember.get(key) and state == "OK":
             if not store.put(key, password):
                 self.ui.notify("Password not saved", f"Could not save the password for {key}.")
         if state == "ALREADY":

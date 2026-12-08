@@ -3,11 +3,19 @@
 # One setting per line as key=value. Lines starting with # are ignored.
 # Remove the # in front of a line to use it.
 
-# User name for servers whose address does not name one.
+# User name for when neither --user nor the address gives one (a name
+# in the address, smb://user@server/share, is used as given). Then the
+# tool asks from the Dolphin menu or in a terminal, unless --guest is
+# given, with this name prefilled. Started any other way (a script or
+# autostart entry with no terminal) it does not ask and uses this
+# setting or your login name. Dolphin's location bar hides the user@
+# part of an address until you click it; to log in under another name,
+# browse to smb://server/ without a name or pass --user.
 # Default: your login name on this computer.
 #user=
 
 # Windows domain or workgroup to log in to, when the server needs one.
+# A domain typed with the user name (DOMAIN\user) wins over this one.
 #domain=
 
 # Pin the SMB version: 3.1.1, 3.0.2, 3.0, 3, 2.1, 2.0, default, or 1.0.
