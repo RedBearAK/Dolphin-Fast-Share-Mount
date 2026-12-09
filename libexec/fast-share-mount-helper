@@ -8,6 +8,9 @@
 #
 # It is started by the user-side command fast-share-mount through pkexec
 # (polkit action io.github.redbearak.dolphin-fast-share-mount.mount) or sudo.
+# For unmount and unmount-all, pkexec may instead run
+# fast-share-mount-unmount-helper (action ...dolphin-fast-share-mount.unmount),
+# which execs this script with the same arguments and environment.
 # Every argument is validated here. Mount points are computed here; unmount
 # accepts only a path of exactly the shape <base>/<uid>/<host>/<share> that
 # holds a CIFS mount. The password, when there is one, arrives on stdin

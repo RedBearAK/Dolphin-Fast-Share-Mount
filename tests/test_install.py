@@ -256,6 +256,7 @@ class SystemPartTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(all_files(self.dest), sorted([
             "usr/local/libexec/fast-share-mount-helper",
+            "usr/local/libexec/fast-share-mount-unmount-helper",
             f"usr/local/share/{APP_ID}/installed-files.txt",
             f"usr/local/share/{APP_ID}/uninstall.sh",
             f"usr/share/polkit-1/actions/{POLICY}",

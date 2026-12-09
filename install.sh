@@ -44,12 +44,16 @@ usage() {
 # ---- file helpers ---------------------------------------------------------------
 
 # A path is safe to put into sed replacement text and a .desktop Exec line
-# (where "%" would start a field code).
+# (where "%" would start a field code): is_plain_path tests it,
+# check_plain_path stops the installer when it is not.
+is_plain_path() {
+    [[ $1 == /* && $1 != *[\"\\\`\$\&\|\;%$'\n'$'\t']* ]]
+}
+
 check_plain_path() {
     local path=$1
     [[ $path == /* ]] || die "Not an absolute path: $path"
-    [[ $path != *[\"\\\`\$\&\|\;%$'\n'$'\t']* ]] \
-        || die "The path contains characters this installer does not handle: $path"
+    is_plain_path "$path" || die "The path contains characters this installer does not handle: $path"
 }
 
 ensure_dir() {
@@ -75,7 +79,8 @@ install_file() {
         die "$target is a folder; move it away and run the installer again"
     fi
     while (( $# >= 2 )); do
-        check_plain_path "$2"
+        # A value is a plain path, or a plain word such as a polkit default.
+        [[ $2 =~ ^[a-z_]+$ ]] || check_plain_path "$2"
         expression+="s|$1|$2|g;"
         shift 2
     done
@@ -128,6 +133,74 @@ write_manifest() {
 
 # ---- system part -------------------------------------------------------------------
 
+# unsafe_folder DIR: print the first folder from DIR up to / that is not
+# root-only (owned by root, not writable by group or others) and return 1;
+# return 0 when all are root-only. DIR is a fully resolved path: with no
+# symbolic link in it, these folders are the only way to change what it names.
+unsafe_folder() {
+    local dir=$1 mode
+    while :; do
+        mode=$(stat -c '%u %a' -- "$dir" 2>/dev/null) || mode="none 777"
+        if [[ ${mode% *} != 0 ]] || (( 0${mode#* } & 022 )); then
+            printf '%s\n' "$dir"
+            return 1
+        fi
+        [[ $dir != / ]] || return 0
+        dir=${dir%/*}
+        dir=${dir:-/}
+    done
+}
+
+# is_simple_folder PATH: PATH is absolute and every component is made only
+# of ASCII letters, digits, ".", "_", "+" and "-", and is neither empty nor
+# "." nor "..". The characters are listed one by one rather than as ranges,
+# so the match does not depend on the locale. This is narrower than
+# is_plain_path: such a path is safe in sed, the shell and the policy's XML.
+is_simple_folder() {
+    local path=$1 rest part
+    local allowed='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-'
+    [[ $path == /* ]] || return 1
+    rest=${path#/}
+    while :; do
+        part=${rest%%/*}
+        [[ -n $part && $part != . && $part != .. && -z ${part//["$allowed"]/} ]] || return 1
+        [[ $rest == */* ]] || return 0
+        rest=${rest#*/}
+    done
+}
+
+# unmount_settings STAGING LIBEXEC: set UNMOUNT_LIBEXEC, the folder that the
+# unmount action and the unmount helper name, and UNMOUNT_ACTIVE, the unmount
+# action's allow_active. LIBEXEC is resolved once, so the password-free
+# pieces never go through a symbolic link, and unmount goes without the
+# password ("yes") only when root alone can change the folders the programs
+# really live in; else "auth_admin_keep", with a warning. A staged install
+# (STAGING set) has nothing to resolve: a package's files land at the real
+# prefix later, so it keeps LIBEXEC as written and "yes".
+UNMOUNT_LIBEXEC="" UNMOUNT_ACTIVE=""
+unmount_settings() {
+    local staging=$1 libexec=$2 folder
+    UNMOUNT_LIBEXEC=$libexec
+    UNMOUNT_ACTIVE=yes
+    [[ -z $staging ]] || return 0
+    if ! folder=$(readlink -f -- "$libexec") || [[ $folder != /* ]]; then
+        UNMOUNT_ACTIVE=auth_admin_keep
+        warn "could not resolve '$libexec'; unmount will keep asking for the password until ./install.sh is run again"
+        return 0
+    fi
+    if ! is_simple_folder "$folder"; then
+        UNMOUNT_ACTIVE=auth_admin_keep
+        warn "'$folder' (where '$libexec' leads) has characters other than ASCII letters, digits and . _ + -; unmount will keep asking for the password"
+        return 0
+    fi
+    UNMOUNT_LIBEXEC=$folder
+    if folder=$(unsafe_folder "$UNMOUNT_LIBEXEC"); then
+        return 0
+    fi
+    UNMOUNT_ACTIVE=auth_admin_keep
+    warn "'$folder' can be changed by a user other than root; the helper will refuse to run from there, and unmount will keep asking for the password until the folder is root-only and ./install.sh is run again"
+}
+
 install_system() {
     local root=$DESTDIR
     if [[ -z $root ]]; then
@@ -135,6 +208,7 @@ install_system() {
     fi
     check_plain_path "$PREFIX"
     local helper="$PREFIX/libexec/fast-share-mount-helper"
+    local unmount_helper="$PREFIX/libexec/fast-share-mount-unmount-helper"
     local policy="/usr/share/polkit-1/actions/$POLICY_NAME"
     local share_dir="$PREFIX/share/$APP_ID"
     local manifest="$share_dir/installed-files.txt"
@@ -142,27 +216,20 @@ install_system() {
     say "Installing the system part under ${root:-}$PREFIX"
     INSTALLED=()
     install_file "$SOURCE_DIR/libexec/fast-share-mount-helper" "$root$helper" 0755
-    install_file "$SOURCE_DIR/polkit/$POLICY_NAME.in" "$root$policy" 0644 @HELPER@ "$helper"
+    unmount_settings "$root" "${helper%/*}"
+    install_file "$SOURCE_DIR/libexec/fast-share-mount-unmount-helper" "$root$unmount_helper" 0755 \
+        @HELPER@ "$UNMOUNT_LIBEXEC/fast-share-mount-helper"
+    install_file "$SOURCE_DIR/polkit/$POLICY_NAME.in" "$root$policy" 0644 @HELPER@ "$helper" \
+        @UNMOUNT_HELPER@ "$UNMOUNT_LIBEXEC/fast-share-mount-unmount-helper" @UNMOUNT_ACTIVE@ "$UNMOUNT_ACTIVE"
     install_file "$SOURCE_DIR/uninstall.sh" "$root$share_dir/uninstall.sh" 0755
     INSTALLED+=("$root$manifest")
     prune_old_files "$root$manifest" "$root" "$root$PREFIX/libexec" "$root/usr/share/polkit-1/actions" "$root$share_dir"
     write_manifest "$root$manifest" "$root"
 
     if [[ -z $root ]]; then
-        local path dir
+        local path
         for path in "${INSTALLED[@]}"; do
             chown root:root -- "$path"
-        done
-        # The user side only starts a helper that no one but root can change,
-        # in folders no one but root can change.
-        dir=$(readlink -f -- "${helper%/*}")
-        while :; do
-            if [[ $(stat -c %u -- "$dir") != 0 ]] || (( 0$(stat -c %a -- "$dir") & 022 )); then
-                warn "$dir can be changed by a user other than root; the helper will refuse to run from there"
-            fi
-            [[ $dir != / ]] || break
-            dir=${dir%/*}
-            dir=${dir:-/}
         done
         if command -v pkaction >/dev/null; then
             if pkaction --action-id "$POLKIT_ACTION" >/dev/null 2>&1; then
@@ -284,6 +351,8 @@ main() {
     esac
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
 
 # End of File #

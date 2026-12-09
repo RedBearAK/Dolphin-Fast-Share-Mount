@@ -1,0 +1,34 @@
+#!/bin/bash
+#
+# fast-share-mount-unmount-helper
+#
+# Root entry point of Dolphin-Fast-Share-Mount for unmounting only. Its
+# polkit action (io.github.redbearak.dolphin-fast-share-mount.unmount)
+# lets a local, active session run it without the admin password, so it
+# accepts nothing but the two unmount commands and hands them, with every
+# argument unchanged, to fast-share-mount-helper, which validates them.
+# The helper's path is written in by install.sh; nothing here reads it
+# from the environment, the working folder or this script's own path.
+#
+# Usage:
+#   fast-share-mount-unmount-helper unmount --uid UID --path MOUNTPOINT [--lazy]
+#   fast-share-mount-unmount-helper unmount-all --uid UID [--lazy]
+#
+# On a refused command, one line on stderr in fast-share-mount-helper's
+# format (EUSAGE <tab> message <tab>) and exit status 2.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+case ${1:-} in
+    unmount|unmount-all) exec "@HELPER@" "$@" ;;
+    *)
+        printf '%s\t%s\t%s\n' EUSAGE "Usage: fast-share-mount-unmount-helper unmount|unmount-all ..." "" >&2
+        exit 2
+        ;;
+esac
+
+# End of File #

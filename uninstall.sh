@@ -174,6 +174,7 @@ uninstall_system() {
             "$root$prefix/libexec" "$root/usr/share/polkit-1/actions" "$root$share_dir"
         if [[ $prefix == /usr/local || -n $PREFIX_GIVEN ]]; then
             remove_file "$root$prefix/libexec/fast-share-mount-helper"
+            remove_file "$root$prefix/libexec/fast-share-mount-unmount-helper"
         fi
         remove_tree "$root$share_dir"
     done

@@ -43,6 +43,9 @@ HELPER_CANDIDATES = (
     "/usr/local/libexec/fast-share-mount-helper",
 )
 POLKIT_ACTION = "io.github.redbearak.dolphin-fast-share-mount.mount"
+POLKIT_UNMOUNT_ACTION = "io.github.redbearak.dolphin-fast-share-mount.unmount"
+UNMOUNT_HELPER_NAME = "fast-share-mount-unmount-helper"
+UNMOUNT_VERBS = ("unmount", "unmount-all")
 SERVICE_MENUS = ("dolphin-fast-share-mount.desktop", "dolphin-fast-share-mount-unmount.desktop")
 SEARCH_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 LOG_MAX_BYTES = 1024 * 1024
@@ -1133,6 +1136,21 @@ def find_helper() -> tuple:
     return None, "the helper is not installed (run ./install.sh from the project folder)"
 
 
+def find_unmount_helper(helper: str) -> tuple:
+    """(path, None) for a trusted unmount helper next to HELPER, (None, None)
+    when there is none, or (None, reason) when it is not safe to run as root
+    or not executable (pkexec could not start it)."""
+    candidate = os.path.join(os.path.dirname(helper), UNMOUNT_HELPER_NAME)
+    if not os.path.lexists(candidate):
+        return None, None
+    problem = is_root_secure(candidate)
+    if problem is not None:
+        return None, problem
+    if not os.stat(candidate).st_mode & 0o111:
+        return None, f"'{candidate}' is not executable"
+    return candidate, None
+
+
 @dataclass
 class HelperResult:
     ok: bool
@@ -1163,10 +1181,10 @@ class Elevator:
     def __init__(self, log: Log):
         self.log = log
 
-    def methods(self, helper: str) -> list:
+    def methods(self, helper: str, pkexec_helper: str | None = None) -> list:
         found = []
         if which("pkexec"):
-            found.append(("pkexec", [which("pkexec"), helper], None))
+            found.append(("pkexec", [which("pkexec"), pkexec_helper or helper], None))
         askpass = which("ksshaskpass") or which("ssh-askpass")
         if which("sudo") and askpass:
             env = dict(os.environ, SUDO_ASKPASS=askpass)
@@ -1174,7 +1192,20 @@ class Elevator:
         return found
 
     def run_helper(self, helper: str, args: list, password: str | None = None) -> HelperResult:
-        methods = self.methods(helper)
+        # Through pkexec, unmounting goes through the unmount helper, whose
+        # polkit action does not ask in a local session; sudo uses the helper.
+        pkexec_helper = None
+        if args and args[0] in UNMOUNT_VERBS and which("pkexec"):
+            pkexec_helper, reason = find_unmount_helper(helper)
+            fallback = f"pkexec runs '{helper}', which asks for the password"
+            if reason is not None:
+                self.log.warning(f"not using the unmount helper: {reason}; {fallback}")
+            elif pkexec_helper is None:
+                self.log.info(f"no '{UNMOUNT_HELPER_NAME}' next to '{helper}'; {fallback}")
+            else:
+                # The polkit action names the resolved path (see install.sh).
+                pkexec_helper = os.path.realpath(pkexec_helper)
+        methods = self.methods(helper, pkexec_helper)
         if not methods:
             return HelperResult(False, [], "EMISSING",
                                 "No way to get root rights: neither pkexec nor sudo with "
@@ -1921,6 +1952,33 @@ class App:
         if which("pkexec"):
             row("Root rights", "ok", "pkexec, " + ("polkit action installed" if policy else
                                                   "polkit action NOT installed (generic prompt)"))
+            unmount_helper, reason = find_unmount_helper(helper) if helper else (None, None)
+            missing = []
+            if unmount_helper is None:
+                missing.append(reason or "unmount helper not installed")
+            done = pkaction and run([pkaction, "--verbose", "--action-id", POLKIT_UNMOUNT_ACTION],
+                                    timeout=10)
+            if not (done and done.returncode == 0):
+                missing.append("polkit unmount action not installed")
+            if missing:
+                row("Unmount without password", "none",
+                    "; ".join(missing) + " (unmount asks; run ./install.sh again)")
+            else:
+                active = re.search(r"^\s*implicit active:\s*(\S+)\s*$", done.stdout, re.M)
+                named = re.search(r"^\s*annotation:\s*org\.freedesktop\.policykit\.exec\.path -> (.+)$",
+                                  done.stdout, re.M)
+                if not active or not named:
+                    row("Unmount without password", "unknown",
+                        "could not read the polkit unmount action from pkaction --verbose")
+                elif active.group(1) != "yes":
+                    row("Unmount without password", "none",
+                        "asks (install.sh's warning said why; run ./install.sh again after fixing it)")
+                elif named.group(1).strip() != os.path.realpath(unmount_helper):
+                    row("Unmount without password", "none",
+                        f"the polkit action names another program: '{named.group(1).strip()}' "
+                        "(unmount asks; run ./install.sh again)")
+                else:
+                    row("Unmount without password", "ok", unmount_helper)
         elif which("sudo") and askpass:
             row("Root rights", "ok", f"sudo -A with {askpass}")
         else:

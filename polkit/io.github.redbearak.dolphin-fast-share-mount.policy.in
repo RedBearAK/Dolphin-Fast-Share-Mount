@@ -7,6 +7,13 @@
   <vendor_url>https://github.com/RedBearAK/Dolphin-Fast-Share-Mount</vendor_url>
   <icon_name>folder-network</icon_name>
 
+  <!-- pkexec picks an action by the program's path. Each action names its
+       own program; the exec.argv1 annotation is not used, because polkit
+       before 0.107 ignores it. install.sh names the unmount helper by its
+       fully resolved path and sets the unmount action's allow_active to
+       "yes" only when root alone can change the folders on that path, else
+       to "auth_admin_keep". -->
+
   <action id="io.github.redbearak.dolphin-fast-share-mount.mount">
     <description>Mount or unmount a network share as a kernel CIFS mount</description>
     <message>Authentication is required to mount or unmount a network share for fast access</message>
@@ -16,6 +23,17 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">@HELPER@</annotate>
+  </action>
+
+  <action id="io.github.redbearak.dolphin-fast-share-mount.unmount">
+    <description>Unmount network shares this tool mounted for you</description>
+    <message>Authentication is required to unmount a network share mounted for fast access</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>@UNMOUNT_ACTIVE@</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@UNMOUNT_HELPER@</annotate>
   </action>
 </policyconfig>
 <!-- End of File -->

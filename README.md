@@ -85,7 +85,8 @@ Run it as yourself, not with sudo. It asks for root rights once, for the system 
 | Settings template (only if you have none) | `~/.config/dolphin-fast-share-mount.conf` |
 | Uninstaller copy and file list | `~/.local/share/dolphin-fast-share-mount/` |
 | Root helper | `/usr/local/libexec/fast-share-mount-helper` |
-| polkit action | `/usr/share/polkit-1/actions/io.github.redbearak.dolphin-fast-share-mount.policy` |
+| Unmount entry point | `/usr/local/libexec/fast-share-mount-unmount-helper` |
+| polkit actions | `/usr/share/polkit-1/actions/io.github.redbearak.dolphin-fast-share-mount.policy` |
 | Uninstaller copy and file list | `/usr/local/share/dolphin-fast-share-mount/` |
 
 Running `./install.sh` again repairs an installation: every file is written again with the right permissions, and files an older version installed but this one no longer uses are removed. Your settings file is never overwritten.
@@ -152,7 +153,7 @@ Mounting needs root, so the tool has two halves.
 
 `fast-share-mount` runs as you. It reads the address Dolphin passes, checks whether the share is already mounted (by this tool, or by anything else such as fstab or Smb4K, in which case it opens that mount instead of stacking a second one), checks that the server answers on its SMB port, asks for the user name when started from the menu or a terminal and neither `--user` nor the address gives one (see [Command line](#command-line)), gets the password from KWallet or asks for it, and starts the helper through pkexec.
 
-`fast-share-mount-helper` is a bash script, the only code that runs as root. It:
+`fast-share-mount-helper` is a bash script and, with the small `fast-share-mount-unmount-helper` that only passes the two unmount commands on to it, the only code that runs as root. It:
 
 - validates every argument (server name, share name, user name, domain, port, SMB version), refusing anything that could add a mount option, such as a comma in a share name;
 - computes every mount point itself; for unmounting it accepts only a path of exactly the shape `/run/dolphin-fast-share-mount/<uid>/<server>/<share>` that holds a CIFS mount;
@@ -162,7 +163,11 @@ Mounting needs root, so the tool has two halves.
 - mounts with `uid`/`gid` set to you, `noperm` (the server enforces permissions), `nosuid` and `nodev`;
 - checks the mount is really there and readable before reporting success.
 
-The user side only starts a helper that is owned by root in folders only root can change. The polkit action uses `auth_admin_keep`: one password prompt covers a few minutes of mounting and unmounting.
+The user side only starts a helper that is owned by root in folders only root can change.
+
+Mounting asks for the admin password. Unmounting your own fast mounts from a local desktop session does not, because unmount only releases shares this tool mounted for you, under your own folder in `/run/dolphin-fast-share-mount`. The password-free path is a separate small program, `fast-share-mount-unmount-helper`, that accepts only the two unmount commands and hands them to the helper, with a polkit action of its own. A remote or inactive session still asks, and so does the `sudo` fallback. The installer sets up password-free unmounting only when root alone can change the folders the programs really live in (an install folder that is a symbolic link is followed to where it points); otherwise unmounting keeps asking, and the installer names the folder at fault. That check happens when `./install.sh` runs and is not repeated later: if those folders are opened to other users afterwards, run `./install.sh` again, which then makes unmounting ask. The mount action uses `auth_admin_keep`, which polkit keeps for the process that asked: one run that mounts several shares asks once, but each click in the Dolphin menu starts a new process and asks again.
+
+An installation from an older version needs its system part installed again (`./install.sh` from the project folder) to get the unmount program and its action; until then, unmounting asks for the password as before. `fast-share-mount check` shows which state you are in.
 
 If you want to mount without a password prompt, a polkit rule can allow it for one group. This is not installed by default. As an example, `/etc/polkit-1/rules.d/49-fast-share-mount.rules`:
 
