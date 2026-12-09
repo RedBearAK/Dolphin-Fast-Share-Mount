@@ -785,6 +785,15 @@ cmd_unmount_all() {
 
     while IFS= read -r mountpoint; do
         [[ -n $mountpoint ]] || continue
+        # umount takes the topmost mount at a path, as in cmd_unmount: a path
+        # with something else mounted over the share is left alone.
+        if ! mount_entry_at "$MOUNTINFO" "$mountpoint" || [[ $ENTRY_FSTYPE != cifs && $ENTRY_FSTYPE != smb3 ]]; then
+            log warning "not unmounting '$mountpoint': the top mount there is '${ENTRY_FSTYPE:-none}', not CIFS"
+            failed=$((failed + 1))
+            first_code=${first_code:-EBUSY}
+            details+="$mountpoint: Another file system is mounted over the share; "
+            continue
+        fi
         if ! unmount_one "$mountpoint" "$lazy"; then
             failed=$((failed + 1))
             first_code=${first_code:-$UNMOUNT_CODE}
