@@ -30,7 +30,7 @@ Dolphin's sidebar lists each mount under Remote. Its own **Unmount** (in the ent
 
 Both entries sit in the main context menu, next to each other (`X-KDE-Priority=TopLevel`), so they never end up in Dolphin's **Actions** submenu, which collects service menu entries once more than four apply. They also do not count towards those four.
 
-Every outcome is a desktop notification, and every failure is also a dialog that names the cause: wrong password, an account or share the server refuses, share not found, server not reachable, a missing component with the command that installs it, or a dismissed authorisation request.
+Outcomes are desktop notifications, and a failure is also a dialog that names the cause: wrong password, an account or share the server refuses, share not found, server not reachable, a missing component with the command that installs it, or a dismissed authorisation request. Started from the menu over several shares (several selected, or several picked on a server), a run shows one summary notification at the end instead of one per share, and the shares that failed are listed together in a dialog. Questions, and problems found before any share is handled, still show on their own. In such a run a missing component or a dismissed authorisation is shown when it happens and ends the run; a run in a terminal carries on with the next share as before.
 
 The mount appears at:
 

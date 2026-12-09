@@ -69,6 +69,12 @@ CONFIG_CHOICES = {
 }
 FOLDER_NAME_ALIASES = {"share": "{share}"}
 SIDEBAR_NAME_LIMIT = 40
+# A run over several shares ends with one summary (see RunReport): at most
+# SUMMARY_NAMES names per group, each name cut to SUMMARY_NAME_LIMIT
+# characters and each cause to SUMMARY_CAUSE_LIMIT. The log keeps them all.
+SUMMARY_NAMES = 6
+SUMMARY_NAME_LIMIT = 40
+SUMMARY_CAUSE_LIMIT = 100
 # {share}: the share. {server_address}: the server as in the address
 # (photos.local, photos.example.net or an IP address). {server_display_name}:
 # the name it announces, shown in Dolphin's network view (Photos), else the
@@ -770,15 +776,25 @@ class UI:
         if which("kdialog"):
             run(["kdialog", "--title", title, "--passivepopup", body, "8"], timeout=10)
 
+    def record(self, title: str, body: str, failure: bool = False) -> None:
+        """Log and print what notify (or error, for a FAILURE) would, without
+        showing it: a run over several shares shows one summary instead."""
+        (self.log.error if failure else self.log.info)(f"{title}: {body}")
+        print(f"{title}: {body}", file=sys.stderr)
+
     def error(self, title: str, body: str) -> None:
-        details = (f"{body}\n\nDetails: journalctl -t {COMMAND} -t {COMMAND}-helper "
-                   f"--since '{time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() - 300))}'"
-                   f"\nLog: {os.path.join(state_dir(), 'log')}")
         self.log.error(f"{title}: {body}")
         print(f"{title}: {body}", file=sys.stderr)
         if not self.gui:
             return
         self.notify(title, body, urgent=True)
+        self.error_dialog(title, body)
+
+    def error_dialog(self, title: str, body: str) -> None:
+        """The dialog of error, with where to find the details."""
+        details = (f"{body}\n\nDetails: journalctl -t {COMMAND} -t {COMMAND}-helper "
+                   f"--since '{time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() - 300))}'"
+                   f"\nLog: {os.path.join(state_dir(), 'log')}")
         if which("kdialog"):
             run(["kdialog", "--title", APP_NAME, "--error", f"{title}\n\n{details}"], timeout=3600)
         elif which("zenity"):
@@ -1321,10 +1337,134 @@ def explain(result: HelperResult, ref: ShareRef, user: str) -> tuple:
     return ("Mount failed", f"{result.message}." + (f" ({result.detail})" if result.detail else ""))
 
 
+class RunReport:
+    """The outcomes of one mount or unmount run, reported through add. A run
+    over one share, or any run without dialogs, shows each outcome as it
+    comes, as before. A run over several shares with dialogs logs each one
+    and ends (finish) with one notification and at most one dialog that
+    lists the failures, both bounded by the SUMMARY_ limits."""
+
+    GROUPS = {
+        "mount": (("mounted", "Mounted"), ("already", "Already mounted"),
+                  ("cancelled", "Cancelled"), ("unsaved", "Password not saved"),
+                  ("failed", "Failed"), ("untried", "Not tried"),
+                  ("unopened", "Could not open"), ("open", "Open in your file manager")),
+        "unmount": (("unmounted", "Unmounted"), ("gone", "No longer mounted"),
+                    ("skipped", "Not a fast share mount"), ("failed", "Failed"),
+                    ("untried", "Not tried")),
+    }
+    FINAL = ("mounted", "already", "cancelled", "failed", "stop", "unmounted", "gone", "skipped")
+    DONE = ("mounted", "already", "unmounted", "gone")
+    EXTRA = ("unsaved", "unopened", "open")  # notes beside a share's outcome
+
+    def __init__(self, ui: "UI", action: str = "mount", shares: list = ()):
+        """SHARES: (key, name) of each share the run is to handle."""
+        self.ui, self.action = ui, action
+        self.names = dict(shares)
+        self.deferred = bool(getattr(ui, "gui", False)) and len(self.names) > 1
+        self.current = None
+        self.outcomes = {}  # key: (kind, title, body)
+        self.extras = {kind: [] for kind in self.EXTRA}
+        self.stopped = False
+
+    def begin(self, key) -> None:
+        """The share whose outcomes add reports from now on."""
+        self.current = key
+
+    def add(self, kind: str, title: str | None, body: str, items: list = (),
+            seen: bool = False) -> None:
+        """Report an outcome of the current share. KIND: mounted, already,
+        cancelled, unsaved (mounted, password not saved), failed, stop (a
+        failure no later share gets past: no root rights, a missing
+        component, a dismissed authorisation), unmounted, gone (no longer
+        mounted), skipped (not this tool's mount), unopened or open (ITEMS:
+        the folders). TITLE None: nothing to show at once. SEEN: the
+        person has been shown it already (counted, not shown again)."""
+        failure = kind in ("failed", "stop")
+        if self.action == "mount" and kind in ("unmounted", "gone"):
+            kind = "detail"  # a stale mount detached on the way to mounting it again
+        if not self.deferred:
+            if title is not None and not seen:
+                (self.ui.error if failure else self.ui.notify)(title, body)
+            return
+        if kind == "stop":
+            self.stopped = True  # the run loop ends: shown now, once
+            self.ui.error(title, body)
+        elif title is not None and not seen:
+            self.ui.record(title, body, failure)
+        if kind in self.EXTRA:
+            self.extras[kind].extend(items or [self.names.get(self.current, "?")])
+        elif kind in self.FINAL and self.current is not None:
+            self.outcomes[self.current] = (kind, title, body)
+
+    def settle(self, status: int) -> int:
+        """After the current share: a non-zero STATUS with no outcome
+        reported for it (no FINAL kind in outcomes) counts as failed, so a
+        share cannot end up as "Not tried" or leave the summary calm."""
+        if self.deferred and status and self.current is not None \
+                and self.current not in self.outcomes:
+            body = "No cause was reported; the log has the details."
+            self.ui.record("Failed", f"'{self.names.get(self.current, '?')}': {body}", True)
+            self.outcomes[self.current] = ("failed", "Failed", body)
+        return status
+
+    def crashed(self, error: Exception) -> None:
+        """The current share ended in ERROR (main reports the error itself)."""
+        if self.current is not None and self.current not in self.outcomes:
+            self.outcomes[self.current] = ("failed", "Unexpected error",
+                                           f"{type(error).__name__}: {error}")
+
+    @staticmethod
+    def cut(text: str, limit: int = SUMMARY_CAUSE_LIMIT) -> str:
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    @staticmethod
+    def listed(names: list) -> str:
+        more = len(names) - SUMMARY_NAMES
+        return ", ".join(names[:SUMMARY_NAMES]) + (f" and {more} more" if more > 0 else "")
+
+    def finish(self) -> None:
+        """Show the summary of a run over several shares (nothing otherwise)."""
+        if not self.deferred:
+            return
+        groups = {kind: [] for kind, _ in self.GROUPS[self.action]}
+        dialog, done, failed = [], 0, False
+        for key, name in self.names.items():
+            kind, title, body = self.outcomes.get(key, ("untried", None, None))
+            name = middle_ellipsis(name, SUMMARY_NAME_LIMIT)
+            done += kind in self.DONE
+            if kind in ("failed", "stop"):
+                failed = True
+                groups["failed"].append(f"{name} ({self.cut(title or '?')})")
+                if kind == "failed":  # a stop was shown when it came
+                    dialog.append(f"{name}: {self.cut(body or '?')}")
+            else:
+                groups.setdefault(kind, []).append(name)
+        for kind in self.EXTRA:
+            if kind in groups:
+                limit = SUMMARY_CAUSE_LIMIT if kind == "open" else SUMMARY_NAME_LIMIT
+                groups[kind] = [middle_ellipsis(item, limit) for item in self.extras[kind]]
+        verb = "Mounted" if self.action == "mount" else "Unmounted"
+        total = len(self.names)
+        title = f"{verb} {total} shares" if done == total else f"{verb} {done} of {total} shares"
+        body = "\n".join(f"{label}: {self.listed(groups[kind])}"
+                         for kind, label in self.GROUPS[self.action] if groups[kind])
+        self.ui.notify(title, body, urgent=failed)
+        if dialog:
+            more = len(dialog) - SUMMARY_NAMES
+            text = "\n".join(dialog[:SUMMARY_NAMES])
+            if more > 0:
+                text += f"\nand {more} more (all of them are in the log)"
+            what = "mounted" if self.action == "mount" else "unmounted"
+            self.ui.error_dialog(f"{len(dialog)} of {total} shares could not be {what}", text)
+
+
 # ---- commands --------------------------------------------------------------------------------------
 
 
 class App:
+    _report = None  # the RunReport of the mount or unmount run under way
+
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.log = Log(debug=bool(os.environ.get("FAST_SHARE_MOUNT_DEBUG")))
@@ -1341,10 +1481,16 @@ class App:
 
     # -- shared pieces --
 
+    @property
+    def report(self) -> RunReport:
+        """Where every outcome of a share goes: the run's collector, or
+        outside a run one that shows each outcome at once."""
+        return self._report or RunReport(self.ui)
+
     def helper_or_error(self) -> str | None:
         helper, problem = find_helper()
         if helper is None:
-            self.ui.error("Helper missing", problem[0].upper() + problem[1:] + ".")
+            self.report.add("stop", "Helper missing", problem[0].upper() + problem[1:] + ".")
         return helper
 
     def open_folder(self, path: str) -> None:
@@ -1366,7 +1512,8 @@ class App:
         elif which("xdg-open"):
             runs = [[which("xdg-open"), path] for path in paths]
         else:
-            self.ui.notify("Mounted", f"Open {', '.join(paths)} in your file manager.")
+            self.report.add("open", "Mounted", f"Open {', '.join(paths)} in your file manager.",
+                            items=paths)
             return
         for argv in runs:
             self.log.debug(f"opening: {' '.join(argv)}")
@@ -1374,7 +1521,8 @@ class App:
                 subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             except OSError as error:
-                self.ui.notify("Could not open the folder", f"{argv[-1]}: {error.strerror}")
+                self.report.add("unopened", "Could not open the folder",
+                                f"{argv[-1]}: {error.strerror}", items=[argv[-1]])
 
     @staticmethod
     def subfolder(mountpoint: str, ref: ShareRef) -> str:
@@ -1410,12 +1558,25 @@ class App:
         # Folders open together at the end: Dolphin started twice in quick
         # succession opens only one of them.
         self.to_open = []
+        hosts = {ref.host for ref in refs}
+        self._report = RunReport(self.ui, "mount", [
+            (ref.key, ref.share if len(hosts) < 2 else f"{ref.host}/{ref.share}") for ref in refs])
         try:
             for ref in refs:
-                status = max(status, self.mount_one(ref))
+                if self._report.stopped:
+                    break
+                self._report.begin(ref.key)
+                status = max(status, self._report.settle(self.mount_one(ref)))
+        except Exception as error:
+            self._report.crashed(error)
+            raise
         finally:
             folders, self.to_open = self.to_open, None
-            self.launch_folders(self.folders_to_show(folders))
+            try:
+                self.launch_folders(self.folders_to_show(folders))
+            finally:
+                report, self._report = self._report, None
+                report.finish()
         return status
 
     def folders_to_show(self, paths: list) -> list:
@@ -1532,13 +1693,15 @@ class App:
         if reuse and host in cancelled:
             self.log.info(f"user name for '{host}' cancelled earlier in this run; "
                           f"skipping share '{ref.share}'")
+            self.report.add("cancelled", None, "")
             return None, None, 1
         if not self.ui.can_ask():
             # Used as a plain name, as when nothing is asked (see mount_one).
             if default and (default.lower() == "guest" or is_valid_user(default)):
                 self.log_login(default, None, host, "the default, with no way to ask")
                 return default, None, 0
-            self.ui.error("Cannot mount this location", f"User name not supported: {default}")
+            self.report.add("failed", "Cannot mount this location",
+                            f"User name not supported: {default}")
             return None, None, 2
         # A default that would not pass as an answer (a login name such as
         # '--geometry') is not passed to the dialog: the box starts empty.
@@ -1550,7 +1713,7 @@ class App:
             if answer is None:
                 if reuse:
                     cancelled.add(host)
-                    self.ui.notify("Cancelled", f"No user name given for {ref.host}.")
+                    self.report.add("cancelled", "Cancelled", f"No user name given for {ref.host}.")
                 return None, None, 1
             problem, domain, name = self.login_problem(answer)
             if problem is None:
@@ -1558,6 +1721,8 @@ class App:
                 self.log_login(name, domain, host, "the name box")
                 return name, domain, 0
             self.ui.error("Cannot mount this location", problem)
+        # Each refused answer was shown as it came: counted, not shown again.
+        self.report.add("failed", "User name not supported", problem, seen=True)
         return None, None, 2
 
     @staticmethod
@@ -1603,7 +1768,7 @@ class App:
         guest = self.args.guest or user.lower() == "guest"
         domain = ref.domain or self.config["domain"] or None
         if explicit and not guest and not is_valid_user(user):
-            self.ui.error("Cannot mount this location", f"User name not supported: {user}")
+            self.report.add("failed", "Cannot mount this location", f"User name not supported: {user}")
             return 2
 
         entries = read_mounts()
@@ -1618,14 +1783,14 @@ class App:
                     note = f" (logged in as {mounted_as})"
                 elif mounted_as and not guest and mounted_as.lower() != user.lower():
                     note = f" (logged in as {mounted_as}; unmount it to log in as {user})"
-                self.ui.notify("Already mounted", f"{ref.source} is already mounted at "
-                               f"{own.target}{note}.")
+                self.report.add("already", "Already mounted", f"{ref.source} is already mounted at "
+                                f"{own.target}{note}.")
                 self.open_folder(self.subfolder(own.target, ref))
                 return 0
             if not self.ui.ask_yes_no(f"{ref.source} is mounted at {own.target} but the server "
                                       f"does not answer (stale mount). Detach it and mount again?"):
-                self.ui.error("Stale mount", f"{own.target} does not answer. Unmount it with: "
-                              f"{COMMAND} unmount --force {own.target}")
+                self.report.add("failed", "Stale mount", f"{own.target} does not answer. Unmount "
+                                f"it with: {COMMAND} unmount --force {own.target}")
                 return 1
             if self.unmount_entry(own, lazy=True) != 0:
                 return 1
@@ -1633,8 +1798,8 @@ class App:
             # Someone else's mount is only used when it answers and this user
             # can open it; otherwise this user gets a mount of their own.
             if path_responds(entry.target) and os.access(entry.target, os.R_OK | os.X_OK):
-                self.ui.notify("Already mounted elsewhere", f"{ref.source} is already mounted at "
-                               f"{entry.target} (not by {APP_NAME}); opening that.")
+                self.report.add("already", "Already mounted elsewhere", f"{ref.source} is already "
+                                f"mounted at {entry.target} (not by {APP_NAME}); opening that.")
                 self.open_folder(self.subfolder(entry.target, ref))
                 return 0
             self.log.info(f"{entry.source} at {entry.target} is not usable by this user; "
@@ -1644,7 +1809,8 @@ class App:
         if problem is not None and ref.port is None and tcp_probe(ref.host, 139) is None:
             problem = None
         if problem is not None:
-            self.ui.error("Server not reachable", f"Server {ref.host} not reachable: {problem}.")
+            self.report.add("failed", "Server not reachable",
+                            f"Server {ref.host} not reachable: {problem}.")
             return 1
 
         helper = self.helper_or_error()
@@ -1709,13 +1875,13 @@ class App:
         if not guest:
             password = store.get(key) if store.kind else None
             if password is None and not ask_password(""):
-                self.ui.notify("Cancelled", f"No password given for {key}.")
+                self.report.add("cancelled", "Cancelled", f"No password given for {key}.")
                 return 1
 
         for attempt in range(3):
             if password is not None and len(password.encode("utf-8", "surrogateescape")) > 512:
-                self.ui.error("Password too long", "The password is longer than 512 bytes, "
-                              "which is the most mount.cifs accepts.")
+                self.report.add("failed", "Password too long", "The password is longer than 512 "
+                                "bytes, which is the most mount.cifs accepts.")
                 return 1
             result = self.elevator.run_helper(helper, helper_args(), password)
             tried = "" if guest else user  # the login the result is about
@@ -1755,21 +1921,25 @@ class App:
                 getattr(self, "_server_users", {}).pop(ref.host.lower(), None)
             title, body = explain(result, ref, tried)
             self.log.error(f"helper: {result.code} {result.message} [{result.detail}]")
-            self.ui.error(title, body)
+            self.report.add("stop" if result.code in ("EMISSING", "EAUTHORIZE") else "failed",
+                            title, body)
             return 1
 
         state, mountpoint, version = (result.lines[-1] + ["", "", ""])[:3]
         if not mountpoint or not path_responds(mountpoint):
-            self.ui.error("Mount failed", f"The helper reported {state} but {mountpoint or '?'} "
-                          f"does not answer.")
+            self.report.add("failed", "Mount failed", f"The helper reported {state} but "
+                            f"{mountpoint or '?'} does not answer.")
             return 1
         if prompted and password is not None and remember.get(key) and state == "OK":
             if not store.put(key, password):
-                self.ui.notify("Password not saved", f"Could not save the password for {key}.")
+                self.report.add("unsaved", "Password not saved",
+                                f"Could not save the password for {key}.")
         if state == "ALREADY":
-            self.ui.notify("Already mounted", f"{ref.source} is already mounted at {mountpoint}.")
+            self.report.add("already", "Already mounted",
+                            f"{ref.source} is already mounted at {mountpoint}.")
         else:
-            self.ui.notify("Mounted", f"Mounted {ref.source} at {mountpoint} (SMB {version}).")
+            self.report.add("mounted", "Mounted",
+                            f"Mounted {ref.source} at {mountpoint} (SMB {version}).")
         self.open_folder(self.subfolder(mountpoint, ref))
         return 0
 
@@ -1807,12 +1977,13 @@ class App:
                 result = self.elevator.run_helper(helper, args + ["--lazy"])
         if not result.ok:
             if result.code == "ENOTMOUNTED":
-                self.ui.notify("Not mounted", f"{entry.target} is no longer mounted.")
+                self.report.add("gone", "Not mounted", f"{entry.target} is no longer mounted.")
                 return 0
-            self.ui.error("Unmount failed", f"{entry.target}: {result.message}."
-                          + (f" ({result.detail})" if result.detail else ""))
+            self.report.add("stop" if result.code in ("EMISSING", "EAUTHORIZE") else "failed",
+                            "Unmount failed", f"{entry.target}: {result.message}."
+                            + (f" ({result.detail})" if result.detail else ""))
             return 1
-        self.ui.notify("Unmounted", f"{entry.source} ({entry.target}).")
+        self.report.add("unmounted", "Unmounted", f"{entry.source} ({entry.target}).")
         return 0
 
     def cmd_unmount_choose(self, entries: list) -> int:
@@ -1840,8 +2011,20 @@ class App:
         if picked is None:
             return 0
         status = 0
-        for index in picked:
-            status = max(status, self.unmount_entry(own[index], self.args.force))
+        self._report = RunReport(self.ui, "unmount", self.share_names(
+            [(own[index].target, own[index], os.path.basename(own[index].target)) for index in picked]))
+        try:
+            for index in picked:
+                if self._report.stopped:
+                    break
+                self._report.begin(own[index].target)
+                status = max(status, self._report.settle(self.unmount_entry(own[index], self.args.force)))
+        except Exception as error:
+            self._report.crashed(error)
+            raise
+        finally:
+            report, self._report = self._report, None
+            report.finish()
         return status
 
     def cmd_unmount(self) -> int:
@@ -1870,33 +2053,78 @@ class App:
             self.ui.error("Nothing to unmount", "Give a path, an smb:// address or --all.")
             return 2
         status, done = 0, set()
+        self._report = RunReport(self.ui, "unmount", self.unmount_shares(entries))
+        try:
+            for text in self.args.targets:
+                if self._report.stopped:
+                    break
+                try:
+                    entry, label = self.resolve_target(text, entries)
+                except UsageError as error:
+                    self._report.begin(text)
+                    self.report.add("failed", "Cannot unmount", str(error))
+                    status = 2
+                    continue
+                self._report.begin(entry.target if entry is not None else label)
+                if entry is None:
+                    self.report.add("skipped", "Not a fast share mount", f"{label} is not on a "
+                                    f"{APP_NAME} mount; nothing to unmount.")
+                    continue
+                if entry.target.startswith(MOUNT_BASE + "/") and not is_own_mount(entry, self.uid):
+                    self.report.add("failed", "Not your mount", f"{label} belongs to another "
+                                    f"user's {APP_NAME} mount. Leaving it alone.")
+                    status = max(status, 1)
+                    continue
+                if not is_own_mount(entry, self.uid):
+                    self.report.add("failed", "Not a fast share mount", f"{label} is on "
+                                    f"{entry.source}, mounted at {entry.target} by something else "
+                                    f"(fstab, Smb4K or a manual mount). Leaving it alone.")
+                    status = max(status, 1)
+                    continue
+                if entry.target in done:
+                    continue
+                done.add(entry.target)
+                status = max(status, self._report.settle(self.unmount_entry(entry, self.args.force)))
+        except Exception as error:
+            self._report.crashed(error)
+            raise
+        finally:
+            report, self._report = self._report, None
+            report.finish()
+        return status
+
+    def unmount_shares(self, entries: list) -> list:
+        """(key, name) of each distinct mount or location the targets name,
+        keyed as cmd_unmount reports them: several files in one share are
+        one share."""
+        shares = {}
         for text in self.args.targets:
             try:
                 entry, label = self.resolve_target(text, entries)
-            except UsageError as error:
-                self.ui.error("Cannot unmount", str(error))
-                status = 2
+            except UsageError:
+                shares.setdefault(text, (text, None, text))
                 continue
             if entry is None:
-                self.ui.notify("Not a fast share mount", f"{label} is not on a "
-                               f"{APP_NAME} mount; nothing to unmount.")
-                continue
-            if entry.target.startswith(MOUNT_BASE + "/") and not is_own_mount(entry, self.uid):
-                self.ui.error("Not your mount", f"{label} belongs to another user's "
-                              f"{APP_NAME} mount. Leaving it alone.")
-                status = max(status, 1)
-                continue
-            if not is_own_mount(entry, self.uid):
-                self.ui.error("Not a fast share mount", f"{label} is on {entry.source}, "
-                              f"mounted at {entry.target} by something else "
-                              f"(fstab, Smb4K or a manual mount). Leaving it alone.")
-                status = max(status, 1)
-                continue
-            if entry.target in done:
-                continue
-            done.add(entry.target)
-            status = max(status, self.unmount_entry(entry, self.args.force))
-        return status
+                shares.setdefault(label, (label, None, label))
+            else:
+                shares.setdefault(entry.target, (entry.target, entry,
+                                                 os.path.basename(entry.target) or entry.target))
+        return self.share_names(list(shares.values()))
+
+    @staticmethod
+    def share_names(shares: list) -> list:
+        """(key, name) for each (key, mount entry or None, label): named as a
+        mount run names them, the share when all are on one server and
+        server/share across servers; LABEL when the entry gives no share."""
+        parts = {}
+        for key, entry, _ in shares:
+            if entry is not None and entry.source.startswith("//"):
+                host, _, share = entry.source[2:].partition("/")
+                if host and share and "/" not in share:
+                    parts[key] = (host, share)
+        several = len({host.lower() for host, _ in parts.values()}) > 1
+        return [(key, (f"{parts[key][0]}/{parts[key][1]}" if several else parts[key][1])
+                 if key in parts else label) for key, _, label in shares]
 
     # -- list --
 
