@@ -212,7 +212,7 @@ runs `bash -n`, `shellcheck` (when installed) and the unit tests (Python `unitte
 
 A small tool like this still takes real time to get right: the mount has to be safe to run as root from a file manager, work the same on Plasma 5 and 6, and never leave anything behind after a reboot. If Fast Share Mount made your network shares faster or easier to use, and you would like me to keep maintaining and improving it, you can throw some money at me through one of these platforms:
 
-<a href="https://www.buymeacoffee.com/RedBearAK"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=RedBearAK&button_colour=865e3c&font_colour=ffffff&font_family=Bree&outline_colour=ffffff&coffee_colour=FFDD00" /></a>
+<a href="https://www.buymeacoffee.com/RedBearAK"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=RedBearAK&button_colour=865e3c&font_colour=ffffff&font_family=Bree&outline_colour=ffffff&coffee_colour=FFDD00" /></a>
 
 https://buymeacoffee.com/RedBearAK
 
